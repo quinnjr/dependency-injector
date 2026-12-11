@@ -38,7 +38,7 @@ git push origin vX.Y.Z
 
 | Workflow | What it does |
 |----------|--------------|
-| [release.yml](.github/workflows/release.yml) | Validates tag == `Cargo.toml` version, runs `cargo test --all-features` + clippy, publishes to **crates.io** in order — `dependency-injector-derive` first, then `dependency-injector`, skipping any version already published — and creates the **GitHub Release** with a changelog grouped from conventional commits. |
+| [release.yml](.github/workflows/release.yml) | Validates tag == `Cargo.toml` version, runs `cargo test --all-features` + clippy, publishes to **crates.io** in order — `dependency-injector-derive` first, then `dependency-injector`, skipping any version already published — and creates the **GitHub Release** with a changelog grouped from conventional commits. Publishing uses crates.io Trusted Publishing (OIDC) from the `crates-io` environment, so no crates.io token is stored in the repo or its secrets; it refuses a tag that is not on `main`. |
 | [build-native.yml](.github/workflows/build-native.yml) | Builds the FFI `cdylib` for **5 platforms** (Linux x64/arm64, macOS x64/arm64, Windows x64) and attaches the libraries plus a **SHA256SUMS** manifest to the GitHub Release. |
 | [build-python-wheels.yml](.github/workflows/build-python-wheels.yml) | Builds platform wheels + sdist for `dependency-injector-rust`, publishes to **PyPI**, and attaches them to the release. |
 | [build-nuget.yml](.github/workflows/build-nuget.yml) | Packs `DependencyInjector` with bundled native runtimes, pushes to **NuGet.org**, and attaches the `.nupkg` to the release. |

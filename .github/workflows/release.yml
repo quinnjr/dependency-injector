@@ -1,3 +1,17 @@
+# Validates the tag, publishes both crates to crates.io with Trusted
+# Publishing (OIDC), and creates the GitHub Release.
+#
+# No registry token is stored anywhere: the publish job asks GitHub for an
+# OIDC token, and crates.io exchanges it for a publish token that lives about
+# 30 minutes and is revoked when the job ends. crates.io accepts it only from
+# this repo, this workflow file (release.yml) and the `crates-io` environment,
+# as set in each crate's Trusted Publishing settings on crates.io.
+#
+# The tag must match the root Cargo.toml version (dependency-injector) and be
+# on main. Every crate whose version is not on crates.io yet is published,
+# dependency-injector-derive first, so a re-run after a partial publish picks
+# up where it stopped.
+
 name: Release
 
 on:
@@ -8,26 +22,38 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   validate:
     name: Validate Release
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Verify version matches tag
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
-          CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "Tag version ($TAG_VERSION) doesn't match Cargo.toml version ($CARGO_VERSION)"
+          set -euo pipefail
+          CARGO_VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "dependency-injector") | .version')
+          if [ "${TAG#v}" != "$CARGO_VERSION" ]; then
+            echo "::error::Tag $TAG doesn't match Cargo.toml version $CARGO_VERSION"
             exit 1
           fi
 
@@ -44,69 +70,96 @@ jobs:
     name: Publish to crates.io
     needs: validate
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # cargo publish builds each crate to verify it.
+    timeout-minutes: 30
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the tag can be checked against main.
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # No build cache here on purpose: a restored target/ from another run
+      # must not be able to influence what gets published.
 
-      - name: Check crates.io for already-published versions
-        id: check
+      - name: Check the tag and find unpublished crates
+        id: plan
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          # Mirrors the check in scripts/publish.sh — both are superseded by
-          # release-plz; see ROADMAP.md item 7. A published version returns
-          # a "version" field from the crates.io API, an unknown one returns "errors".
-          check_published() {
-            local crate_name=$1
-            local version=$2
-            local response
-            if ! response=$(curl -s "https://crates.io/api/v1/crates/${crate_name}/${version}"); then
-              echo "::warning::crates.io API unreachable — proceeding to publish (cargo will reject duplicates)"
-              return 1  # Treat as not published; cargo publish is the backstop
-            fi
-            if echo "$response" | grep -q '"version"' && ! echo "$response" | grep -q '"errors"'; then
-              return 0  # Already published
-            else
-              return 1  # Not published
-            fi
+          set -euo pipefail
+          # Publish order: every crate after the workspace crates it depends on.
+          crates=(dependency-injector-derive dependency-injector)
+          # The crate whose version the tag must carry.
+          primary=dependency-injector
+          meta=$(cargo metadata --no-deps --format-version 1)
+          version_of() {
+            jq -r --arg n "$1" '.packages[] | select(.name == $n) | .version' <<<"$meta"
           }
-
-          MAIN_VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          DERIVE_VERSION=$(grep '^version' dependency-injector-derive/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-
-          if check_published "dependency-injector-derive" "$DERIVE_VERSION"; then
-            echo "::notice::dependency-injector-derive v${DERIVE_VERSION} is already published, skipping"
-            echo "derive_already=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "dependency-injector-derive v${DERIVE_VERSION} is not published yet"
-            echo "derive_already=false" >> "$GITHUB_OUTPUT"
+          primary_version=$(version_of "$primary")
+          if [ -z "$primary_version" ]; then
+            echo "::error::$primary is not in this workspace"
+            exit 1
           fi
-
-          if check_published "dependency-injector" "$MAIN_VERSION"; then
-            echo "::notice::dependency-injector v${MAIN_VERSION} is already published, skipping"
-            echo "already=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "dependency-injector v${MAIN_VERSION} is not published yet"
-            echo "already=false" >> "$GITHUB_OUTPUT"
+          if [ "${TAG#v}" != "$primary_version" ]; then
+            echo "::error::Tag $TAG does not match $primary's version $primary_version"
+            exit 1
           fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $TAG is not on main"
+            exit 1
+          fi
+          # A re-run after a successful publish must not fail on "already
+          # exists". Anything but a clear 200 or 404 from crates.io fails the
+          # job rather than guessing.
+          todo=()
+          for crate in "${crates[@]}"; do
+            version=$(version_of "$crate")
+            if [ -z "$version" ]; then
+              echo "::error::$crate is not in this workspace"
+              exit 1
+            fi
+            status=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -A "$crate-release-workflow (+https://github.com/$GITHUB_REPOSITORY)" \
+              "https://crates.io/api/v1/crates/$crate/$version")
+            if [ "$status" = "200" ]; then
+              echo "::notice::$crate $version is already on crates.io; skipping it"
+            elif [ "$status" = "404" ]; then
+              echo "$crate $version will be published"
+              todo+=("$crate")
+            else
+              echo "::error::crates.io answered HTTP $status for $crate $version"
+              exit 1
+            fi
+          done
+          echo "crates=${todo[*]}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish dependency-injector-derive to crates.io
-        if: steps.check.outputs.derive_already == 'false'
+      - name: Authenticate with crates.io
+        if: steps.plan.outputs.crates != ''
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        if: steps.plan.outputs.crates != ''
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CRATES: ${{ steps.plan.outputs.crates }}
         run: |
-          cd dependency-injector-derive
-          cargo publish --no-verify
-          # Wait for crates.io to index the derive crate before the main crate
-          echo "Waiting 30 seconds for crates.io to index..."
-          sleep 30
-
-      - name: Publish dependency-injector to crates.io
-        if: steps.check.outputs.already == 'false'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --no-verify
+          set -euo pipefail
+          # Cargo waits for each crate to appear in the index before it
+          # returns, so the next crate's verify build can resolve it.
+          for crate in $CRATES; do
+            cargo publish --locked -p "$crate"
+          done
 
   github-release:
     name: Create GitHub Release
@@ -116,9 +169,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Generate changelog
         id: changelog
@@ -170,8 +224,12 @@ jobs:
             echo "${delimiter}"
           } >> "$GITHUB_OUTPUT"
 
+      # build-native, build-nuget and build-python-wheels attach assets to the
+      # same release from their own tag runs, and any of them may create it
+      # first. This action updates an existing release where a plain
+      # `gh release create` would fail, so it stays.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5 # zizmor: ignore[superfluous-actions]
         with:
           body: ${{ steps.changelog.outputs.changelog }}
           draft: false
