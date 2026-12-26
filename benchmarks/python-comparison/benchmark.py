@@ -10,6 +10,7 @@ Compares:
 - punq (lightweight DI)
 """
 
+import os
 import time
 import sys
 from typing import Optional
@@ -137,10 +138,23 @@ def create_punq_container() -> punq.Container:
 # Benchmark utilities
 # =============================================================================
 
+# When DI_BENCH_SMOKE is set to a non-empty value, every benchmark runs a
+# token number of iterations. The resulting timings are meaningless as
+# measurements -- the point is to execute every code path cheaply so CI can
+# catch crashes, import errors and API drift without spending minutes.
+SMOKE = bool(os.environ.get("DI_BENCH_SMOKE"))
+SMOKE_ITERATIONS = 2
+SMOKE_WARMUP = 1
+
+
 def benchmark(name: str, fn, iterations: int = 100000) -> dict:
     """Run a benchmark and return results."""
+    warmup = SMOKE_WARMUP if SMOKE else 1000
+    if SMOKE:
+        iterations = SMOKE_ITERATIONS
+
     # Warm up
-    for _ in range(1000):
+    for _ in range(warmup):
         fn()
 
     # Benchmark
@@ -352,8 +366,10 @@ def main():
     print("============================\n")
 
     print("For comparison with Rust dependency-injector:")
-    print("- Rust singleton resolution: ~17-32 ns")
-    print("- Rust mixed workload (100 ops): ~2.2 µs")
+    print("- Rust singleton resolution: ~9.30 ns")
+    print("- Rust mixed workload (100 ops): ~1.60 µs")
+    print("  (measured on the machine described in BENCHMARK_COMPARISON.md,")
+    print("   not re-measured live here)")
     print()
     print("Best Python times from this benchmark:")
     print(f"- Singleton resolution: {singleton_results[0]['avg_ns']:.0f} ns (manual_di)")
