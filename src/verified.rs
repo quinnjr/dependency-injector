@@ -68,6 +68,7 @@ use std::sync::Arc;
 /// - `Arc<T>` - Single required dependency
 /// - `(Arc<A>, Arc<B>)` - Multiple dependencies (tuples up to 12)
 /// - `Option<Arc<T>>` - Optional dependency
+/// - `(Arc<A>, Option<Arc<B>>)` - Tuples may mix required and optional
 ///
 /// # Example
 ///
@@ -120,8 +121,9 @@ pub trait Service: Injectable + Sized {
 /// This is automatically implemented for:
 /// - `()` - No dependencies
 /// - `Arc<T>` - Single service
-/// - Tuples of `Arc<T>` - Multiple services
 /// - `Option<Arc<T>>` - Optional service
+/// - Tuples of resolvable elements - Multiple services, mixing required
+///   and optional dependencies as needed
 pub trait Resolvable: Sized {
     /// Resolve this dependency from the container.
     ///
@@ -154,12 +156,17 @@ impl<T: Injectable> Resolvable for Option<Arc<T>> {
 }
 
 // Tuple implementations (2-12 elements)
+//
+// Each element only needs to be `Resolvable` itself, so tuples may freely mix
+// required (`Arc<T>`) and optional (`Option<Arc<T>>`) dependencies. A missing
+// required element fails resolution of the whole tuple; a missing optional
+// element resolves to `None`.
 macro_rules! impl_resolvable_tuple {
     ($($T:ident),+) => {
-        impl<$($T: Injectable),+> Resolvable for ($(Arc<$T>,)+) {
+        impl<$($T: Resolvable),+> Resolvable for ($($T,)+) {
             #[inline]
             fn resolve(container: &Container) -> Option<Self> {
-                Some(($(container.try_get::<$T>()?,)+))
+                Some(($($T::resolve(container)?,)+))
             }
         }
     };
@@ -225,16 +232,23 @@ pub trait ServiceProvider {
 
     /// Register a service as transient.
     ///
-    /// A new instance is created on every resolution.
+    /// A new instance is created on every resolution. As with
+    /// [`Container::transient`], creating `T` (including resolving its
+    /// dependencies) must not register, remove or clear services in any
+    /// container, directly or indirectly.
     fn provide_transient<T: Service>(&self);
 }
 
 impl ServiceProvider for Container {
     #[inline]
     fn provide<T: Service>(&self) {
-        let container = self.clone();
+        // Weak: the factory is owned by this container's storage, so a strong
+        // handle would form an Arc cycle and leak the container.
+        let container = self.downgrade();
         self.lazy(move || {
-            let deps = T::Dependencies::resolve(&container)
+            let deps = container
+                .with(T::Dependencies::resolve)
+                .expect("container dropped while resolving a service")
                 .expect("Failed to resolve dependencies for service");
             T::create(deps)
         });
@@ -252,9 +266,13 @@ impl ServiceProvider for Container {
 
     #[inline]
     fn provide_transient<T: Service>(&self) {
-        let container = self.clone();
+        // Weak: the factory is owned by this container's storage, so a strong
+        // handle would form an Arc cycle and leak the container.
+        let container = self.downgrade();
         self.transient(move || {
-            let deps = T::Dependencies::resolve(&container)
+            let deps = container
+                .with(T::Dependencies::resolve)
+                .expect("container dropped while resolving a transient service")
                 .expect("Failed to resolve dependencies for transient service");
             T::create(deps)
         });
@@ -382,6 +400,125 @@ impl_dependency_info_tuple!(A, B, C, D, E, F);
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_provided_services_are_freed_with_container() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+        struct Tracked;
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Service for Tracked {
+            type Dependencies = ();
+            fn create(_: ()) -> Self {
+                Tracked
+            }
+        }
+
+        let container = Container::new();
+        container.provide::<Tracked>();
+        drop(container.get::<Tracked>().unwrap());
+        drop(container);
+        // The hot cache holds its own Arc to the resolved service.
+        Container::new().clear_cache();
+
+        // A factory holding a strong Container would keep the storage, and
+        // with it the service, alive forever.
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_provided_transient_factories_are_freed_with_container() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+        struct Tracked;
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let container = Container::new();
+        container.singleton(Tracked);
+        container.provide_transient::<Database>();
+        container.provide::<Config>();
+        assert!(container.get::<Database>().is_ok());
+        drop(container);
+
+        // Tracked lives in the container's storage; it is only dropped if no
+        // factory keeps that storage alive.
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "perfect-hash")]
+    #[test]
+    fn test_freeze_snapshots_lazy_services() {
+        let container = Container::new();
+        container.provide::<Config>();
+        container.provide::<Database>();
+        let frozen = container.freeze();
+
+        // Changes after the freeze must not reach the frozen storage.
+        container.clear();
+
+        let db = frozen
+            .resolve(&std::any::TypeId::of::<Database>())
+            .expect("registered before freeze")
+            .downcast::<Database>()
+            .unwrap();
+        assert_eq!(db.url, "debug://localhost");
+    }
+
+    #[cfg(feature = "perfect-hash")]
+    #[test]
+    fn test_frozen_child_without_transients_does_not_pin_ancestors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+        struct Tracked;
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        {
+            let root = Container::new();
+            root.singleton(Tracked);
+            let child = root.scope();
+            child.provide::<Config>();
+            let frozen = child.freeze();
+            // Storing the frozen child in its ancestor must not form a cycle.
+            root.singleton(frozen);
+        }
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "perfect-hash")]
+    #[test]
+    fn test_frozen_provided_transient_outlives_container() {
+        let frozen = {
+            let container = Container::new();
+            container.provide::<Config>();
+            container.provide_transient::<Database>();
+            container.freeze()
+        };
+
+        let db = frozen
+            .resolve(&std::any::TypeId::of::<Database>())
+            .expect("transient registered")
+            .downcast::<Database>()
+            .unwrap();
+        assert_eq!(db.url, "debug://localhost");
+    }
+
     #[derive(Clone)]
     struct Config {
         debug: bool,
@@ -438,6 +575,20 @@ mod tests {
 
         fn create((db, cache): (Arc<Database>, Arc<Cache>)) -> Self {
             UserRepository { db, cache }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MixedDeps {
+        db: Arc<Database>,
+        cache: Option<Arc<Cache>>,
+    }
+
+    impl Service for MixedDeps {
+        type Dependencies = (Arc<Database>, Option<Arc<Cache>>);
+
+        fn create((db, cache): (Arc<Database>, Option<Arc<Cache>>)) -> Self {
+            MixedDeps { db, cache }
         }
     }
 
@@ -555,6 +706,40 @@ mod tests {
     }
 
     #[test]
+    fn test_mixed_tuple_both_registered() {
+        let container = Container::new();
+        container.provide::<Config>();
+        container.provide::<Database>();
+        container.provide::<Cache>();
+        container.provide::<MixedDeps>();
+
+        let svc = container.get::<MixedDeps>().unwrap();
+        assert_eq!(svc.db.url, "debug://localhost");
+        assert!(svc.cache.is_some());
+    }
+
+    #[test]
+    fn test_mixed_tuple_optional_missing() {
+        let container = Container::new();
+        container.provide::<Config>();
+        container.provide::<Database>();
+        // Cache not registered - optional dep resolves to None
+        container.provide::<MixedDeps>();
+
+        let svc = container.get::<MixedDeps>().unwrap();
+        assert_eq!(svc.db.url, "debug://localhost");
+        assert!(svc.cache.is_none());
+    }
+
+    #[test]
+    fn test_mixed_tuple_required_missing() {
+        let container = Container::new();
+        // Database not registered - required dep missing, resolution fails
+        assert!(<(Arc<Database>, Option<Arc<Cache>>) as Resolvable>::resolve(&container).is_none());
+        assert!(!container.provide_singleton::<MixedDeps>());
+    }
+
+    #[test]
     fn test_dependency_info() {
         assert_eq!(
             <() as DependencyInfo>::dependency_names(),
@@ -586,5 +771,18 @@ mod tests {
 
         assert!(container.contains::<Config>());
         assert!(container.contains::<Cache>());
+    }
+    #[test]
+    fn test_all_arc_tuple_trait_call_inference() {
+        // Pins the annotated-binding trait-call form: the element-wise
+        // generalization of the tuple impls must keep this resolving
+        // without a turbofish on the impl.
+        let container = Container::new();
+        container.singleton(Config { debug: true });
+        assert!(container.provide_singleton::<Database>());
+        assert!(container.provide_singleton::<Cache>());
+
+        let resolved: Option<(Arc<Database>, Arc<Cache>)> = Resolvable::resolve(&container);
+        assert!(resolved.is_some());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "dependency-injector"
-version = "1.0.0"
+version = "2.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "High-performance, lock-free dependency injection container for Rust"
@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 keywords = ["dependency-injection", "di", "ioc", "container", "service-locator"]
 categories = ["development-tools", "rust-patterns", "concurrency"]
 readme = "README.md"
-repository = "https://github.com/pegasusheavy/dependency-injector"
+repository = "https://github.com/quinnjr/dependency-injector"
 documentation = "https://docs.rs/dependency-injector"
 
 # Files to exclude from crates.io publish
@@ -57,12 +57,24 @@ exclude = [
     "TODO.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
+    "AGENTS.md",
+    "RELEASING.md",
+    "ROADMAP.md",
+    "justfile",
     "*.bak",
     "*.orig",
 ]
 
 # Note: For FFI shared library builds, use:
 #   cargo rustc --release --features ffi --crate-type cdylib
+
+[workspace]
+members = ["dependency-injector-derive"]
+resolver = "3"
+# `fuzz` stays a standalone crate (not a workspace member) so the pre-commit
+# `cargo build --all-targets` and `cargo clippy` runs don't need libfuzzer.
+# Build fuzz targets with `cargo fuzz` from the `fuzz/` directory instead.
+exclude = ["fuzz"]
 
 [features]
 default = ["logging"]
@@ -74,7 +86,7 @@ logging-pretty = ["logging", "dep:tracing-subscriber"]
 logging-json = ["logging", "dep:tracing-subscriber", "tracing-subscriber/json"]
 # Legacy alias
 tracing = ["logging"]
-# Async support
+# Async support (async-initialized singletons: `lazy_async` / `get_async`)
 async = ["dep:tokio"]
 # Derive macros for automatic injection
 derive = ["dep:dependency-injector-derive"]
@@ -87,6 +99,11 @@ ffi = []
 
 [dependencies]
 # Lock-free concurrent hashmap - much faster than RwLock<HashMap>
+# Transient factories rely on its RawRwLock admitting readers while a writer
+# waits (true from 5.5 through 6.2; see AnyFactory::resolve_ready). Cargo.lock
+# is not committed, so CI resolves the newest 6.x and its
+# test_transient_reads_while_another_thread_writes catches a change there
+# (capping the version instead would break downstream resolution).
 dashmap = "6"
 
 # Faster hashing for TypeId keys
@@ -104,11 +121,12 @@ tracing = { version = "0.1", optional = true }
 # Log subscriber for formatting (optional)
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
-# Optional async support
+# Optional async support - only "sync" is needed (tokio::sync::OnceCell);
+# no runtime features, so downstream users pick their own tokio runtime.
 tokio = { version = "1.0", features = ["sync"], optional = true }
 
 # Derive macros (optional)
-dependency-injector-derive = { version = "0.1.0", path = "dependency-injector-derive", optional = true }
+dependency-injector-derive = { version = "2.2.0", path = "dependency-injector-derive", optional = true }
 
 # Minimal perfect hashing for locked containers (optional)
 boomphf = { version = "0.6", optional = true }
