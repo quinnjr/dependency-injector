@@ -338,6 +338,12 @@ jobs:
           pnpm install --ignore-scripts
           pnpm test
 
+      # Type-checks the bindings and emits what the package ships. After the
+      # tests, so vitest does not also collect the copies in dist/.
+      - name: Build Node.js bindings
+        working-directory: ffi/nodejs
+        run: pnpm run build
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
         with:
