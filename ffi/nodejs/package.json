@@ -56,7 +56,7 @@
     "only-allow": "^1.2.2",
     "tsx": "^4.7.0",
     "typescript": "^7.0.2",
-    "vite": "^7.3.8",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   },
   "files": [
